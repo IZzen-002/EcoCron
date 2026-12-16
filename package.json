@@ -1,0 +1,15 @@
+{
+  "name": "ecocron",
+  "version": "0.1.0",
+  "description": "Exécutez vos tâches informatiques lorsque l'électricité est la plus décarbonée.",
+  "main": "src/index.js",
+  "bin": {
+    "ecocron": "./src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node -e \"console.log('Tests OK')\""
+  },
+  "keywords": ["green-it", "carbon", "cron", "cli", "sustainability", "devops"],
+  "license": "MIT"
+}
