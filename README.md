@@ -12,6 +12,6 @@ EcoCron est un orchestrateur léger qui retarde l'exécution de vos scripts, bui
 ## 🚀 Installation rapide
 
 ```bash
-git clone [https://github.com/ton-pseudo/ecocron.git](https://github.com/ton-pseudo/ecocron.git)
-cd ecocron
+git clone https://github.com/IZzen-002/EcoCron.git
+cd EcoCron
 npm install
