@@ -2,6 +2,9 @@
 
 const { exec } = require('child_process');
 
+const RTE_REALTIME_URL =
+  'https://odre.opendatasoft.com/api/explore/v2.1/catalog/datasets/eco2mix-national-tr/records?select=date_heure,taux_co2&where=taux_co2%20IS%20NOT%20NULL&order_by=date_heure%20DESC&limit=1';
+
 function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -36,49 +39,69 @@ function parseDurationMs(value, fallbackMs) {
   return Math.round(num * multipliers[unit]);
 }
 
-function estimateCarbonIntensity(zone) {
-  const hour = new Date().getHours();
-  const baseByZone = {
-    FR: 55,
-    DE: 320,
-    GB: 180,
-    US: 350,
+async function fetchRteFranceCarbon() {
+  const response = await fetch(RTE_REALTIME_URL, {
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const data = await response.json();
+  const record = data?.results?.[0];
+  const value = Number(record?.taux_co2);
+
+  if (!record || !Number.isFinite(value)) {
+    throw new Error('Donnée taux_co2 introuvable dans la réponse RTE');
+  }
+
+  return {
+    value,
+    timestamp: record.date_heure,
+    source: 'RTE éCO2mix (temps réel)',
   };
-  const base = baseByZone[String(zone).toUpperCase()] || 200;
-  const peakFactor = hour >= 18 && hour <= 21 ? 1.25 : hour >= 2 && hour <= 5 ? 0.8 : 1.0;
-  return Math.round(base * peakFactor);
+}
+
+async function fetchCustomApi(zone, apiUrl) {
+  const url = new URL(apiUrl);
+  if (!url.searchParams.has('zone')) {
+    url.searchParams.set('zone', zone);
+  }
+  const response = await fetch(url.toString(), {
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const data = await response.json();
+  const rawValue =
+    data.carbonIntensity ??
+    data.carbon_intensity ??
+    data.taux_co2 ??
+    data.intensity ??
+    data.value;
+  const value = Number(rawValue);
+
+  if (!Number.isFinite(value)) {
+    throw new Error('Valeur carbone absente de la réponse JSON');
+  }
+
+  return {
+    value,
+    timestamp: data.datetime || new Date().toISOString(),
+    source: 'API personnalisée',
+  };
 }
 
 async function getCarbonIntensity(zone, apiUrl) {
   if (apiUrl) {
-    try {
-      const url = new URL(apiUrl);
-      if (!url.searchParams.has('zone')) {
-        url.searchParams.set('zone', zone);
-      }
-      const response = await fetch(url.toString(), {
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      const data = await response.json();
-      const rawValue =
-        data.carbonIntensity ??
-        data.carbon_intensity ??
-        data.intensity ??
-        data.value;
-      const numericValue = Number(rawValue);
-      if (!Number.isFinite(numericValue)) {
-        throw new Error('Valeur carbone absente de la réponse JSON');
-      }
-      return { value: numericValue, source: 'api' };
-    } catch (err) {
-      console.warn(`[EcoCron] ⚠️ API indisponible (${err.message}). Repli sur l'estimation locale.`);
-    }
+    return fetchCustomApi(zone, apiUrl);
   }
-
-  return { value: estimateCarbonIntensity(zone), source: 'estimation' };
+  if (String(zone).toUpperCase() === 'FR') {
+    return fetchRteFranceCarbon();
+  }
+  throw new Error(
+    `Zone "${zone}" non supportée sans --api-url. Utilisez --zone FR (temps réel gratuit) ou fournissez --api-url.`
+  );
 }
 
 function executeCommand(command) {
@@ -104,7 +127,7 @@ async function run() {
   const args = parseArgs(process.argv.slice(2));
 
   const zone = String(args.zone || process.env.ZONE || 'FR');
-  const maxCarbon = Number(args['max-carbon'] ?? process.env.MAX_CARBON ?? 100);
+  const maxCarbon = Number(args['max-carbon'] ?? process.env.MAX_CARBON ?? 60);
   const command = String(
     args.cmd || process.env.CMD || 'echo "Tâche exécutée avec succès par EcoCron !"'
   );
@@ -126,17 +149,30 @@ async function run() {
   while (true) {
     const now = Date.now();
     const deadlineReached = deadline !== null && now >= deadline;
-    const { value: intensity, source } = await getCarbonIntensity(zone, apiUrl);
+
+    let reading;
+    try {
+      reading = await getCarbonIntensity(zone, apiUrl);
+    } catch (err) {
+      console.error(`[EcoCron] ❌ Impossible de récupérer les données réelles : ${err.message}`);
+      if (once) {
+        process.exitCode = 1;
+        break;
+      }
+      console.log(`[EcoCron] ⏳ Nouvelle tentative dans ${Math.round(intervalMs / 1000)}s...`);
+      await sleep(intervalMs);
+      continue;
+    }
 
     console.log(
-      `[EcoCron] Intensité (${source}) pour ${zone} : ${intensity} gCO₂/kWh (seuil : ${maxCarbon})`
+      `[EcoCron] Relevé ${reading.source} (${reading.timestamp}) : ${reading.value} gCO₂/kWh (seuil : ${maxCarbon})`
     );
 
-    if (intensity <= maxCarbon || deadlineReached) {
-      if (deadlineReached && intensity > maxCarbon) {
+    if (reading.value <= maxCarbon || deadlineReached) {
+      if (deadlineReached && reading.value > maxCarbon) {
         console.log('[EcoCron] ⏰ Délai maximum atteint : exécution forcée de la tâche.');
       } else {
-        console.log('[EcoCron] ✅ Condition remplie : lancement de la tâche.');
+        console.log('[EcoCron] ✅ Intensité réelle sous le seuil : lancement de la tâche.');
       }
 
       try {
